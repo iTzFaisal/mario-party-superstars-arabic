@@ -1,0 +1,370 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = ["pycryptodome>=3.20", "cryptography>=42", "zstandard>=0.26.0", "bsdiff4>=1.4", "lz4>=4.4"]
+# ///
+"""iTzFaisal-Arabic - Mario Party Superstars Arabic translation installer.
+
+Double-click it. It finds Eden (or another yuzu-family emulator), your keys and your copy of
+Mario Party Superstars (game folders or the emulator's NAND), checks that it is version 1.1.1, then
+rebuilds and installs the mod "iTzFaisal-Arabic". No game files are distributed: the mod is built from
+your own copy.
+
+Advanced:
+  install.py [NSP/XCI or folder ...]   extra places to look for the base game / 1.1.1 update
+  --romfs DIR      use a RomFS dumped with Eden (right-click > Dump RomFS > Full) instead
+  --emu-dir DIR    emulator user folder (default: auto, e.g. %APPDATA%\\eden or a portable "user" folder)
+  --keys FILE      prod.keys (default: <emulator>/keys/prod.keys)
+  --out DIR        mod folder (default: <emulator>/load/01006FE013472000/iTzFaisal-Arabic)
+"""
+import argparse
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+FROZEN = getattr(sys, "frozen", False)
+HERE = Path(sys.executable if FROZEN else __file__).resolve().parent
+BUNDLE = Path(getattr(sys, "_MEIPASS", HERE))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bsdiff4  # noqa: E402
+import switchfs  # noqa: E402
+from bea import Archive  # noqa: E402
+
+TITLE_ID = "01006FE013472000"
+TITLE_ID_INT = int(TITLE_ID, 16)
+GAME_VERSION = "1.1.1"
+MOD_NAME = "iTzFaisal-Arabic"
+EMULATORS = ["eden", "citron", "sudachi", "suyu", "torzu", "yuzu"]
+
+
+class Fail(Exception):
+    pass
+
+
+def resource(rel: str) -> Path:
+    for base in (BUNDLE, HERE, HERE.parent, Path(__file__).resolve().parent.parent):
+        p = base / rel
+        if p.exists():
+            return p
+    raise Fail(f'data file "{rel}" is missing - re-download the installer.')
+
+
+def load_manifest():
+    return json.loads(resource("patches/manifest.json").read_text(encoding="utf-8"))
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+# ------------------------------------------------------------------ emulator / game discovery
+def emulator_dirs(explicit=None):
+    cands = []
+    if explicit:
+        cands.append(Path(explicit))
+    cands += [HERE / "user", Path.cwd() / "user"]  # portable installs
+    base = os.environ.get("APPDATA")
+    roots = [Path(base)] if base else []
+    roots += [Path.home() / ".local" / "share", Path.home() / "Library" / "Application Support"]
+    for root in roots:
+        cands += [root / e for e in EMULATORS]
+    seen, out = set(), []
+    for c in cands:
+        try:
+            if (c / "keys" / "prod.keys").exists() and c.resolve() not in seen:
+                seen.add(c.resolve())
+                out.append(c)
+        except OSError:
+            continue
+    return out
+
+
+def game_dirs(emu):
+    cfg = emu / "config" / "qt-config.ini"
+    dirs = []
+    if cfg.exists():
+        text = cfg.read_text(encoding="utf-8", errors="replace")
+        deep = dict(re.findall(r"^Paths\\gamedirs\\(\d+)\\deep_scan=(\w+)", text, re.M))
+        for idx, path in re.findall(r"^Paths\\gamedirs\\(\d+)\\path=(.+)$", text, re.M):
+            path = path.strip().strip('"')
+            if path in ("SDMC", "UserNAND", "SysNAND"):
+                continue
+            dirs.append((Path(path), deep.get(idx, "false") == "true"))
+    return dirs
+
+
+def iter_rom_files(places):
+    seen = set()
+    for place, deep in places:
+        if place.is_file() and place.suffix.lower() in (".nsp", ".xci"):
+            files = [place]
+        elif place.is_dir():
+            files = []
+            if deep:
+                files += list(place.rglob("*.nsp")) + list(place.rglob("*.xci"))
+            else:
+                files += list(place.glob("*.nsp")) + list(place.glob("*.xci"))
+        else:
+            continue
+        for f in sorted(files):
+            try:
+                key = f.resolve()
+            except OSError:
+                continue
+            if key not in seen:
+                seen.add(key)
+                yield f
+
+
+def iter_nand_ncas(emu):
+    reg = emu / "nand" / "user" / "Contents" / "registered"
+    if reg.is_dir():
+        for p in sorted(reg.rglob("*.nca")):
+            if not p.name.endswith(".cnmt.nca"):
+                yield p
+
+
+def find_game(emu, keys_path, extra_places, log):
+    """Return (base_nca, [update_ncas]) for Mario Party Superstars, with title keys applied."""
+    keys = switchfs.load_keys(keys_path)
+    if "header_key" not in keys:
+        raise Fail(f"{keys_path} has no header_key - dump fresh keys from your console.")
+    key_files = [keys_path.parent / "title.keys", keys_path.parent / "title.keys_autogenerated"]
+    title_keys = switchfs.load_title_keys(key_files, keys)
+    wanted = {TITLE_ID_INT, TITLE_ID_INT | 0x800}
+    base, updates = None, []
+
+    def consider(nca, *tables):
+        nonlocal base
+        if nca.title_id not in wanted or nca.content_type != switchfs.Nca.CONTENT_PROGRAM:
+            return
+        if not switchfs.apply_title_key(nca, *tables, title_keys):
+            log(f"  (found the game but no working title key for {nca.rights_id})")
+            return
+        if nca.is_update:
+            updates.append(nca)
+        elif base is None:
+            base = nca
+
+    places = list(extra_places) + [(HERE, False), (Path.cwd(), False)]
+    if emu:
+        places += game_dirs(emu)
+    for rom in iter_rom_files(places):
+        try:
+            if rom.suffix.lower() == ".xci":
+                pairs = switchfs.program_ncas_in_xci(str(rom), keys)
+            else:
+                pairs = switchfs.program_ncas_in_nsp(str(rom), keys)
+            found = False
+            for nca, tik_keys in pairs:
+                before = (base, len(updates))
+                consider(nca, tik_keys)
+                found = found or (base, len(updates)) != before
+            if found:
+                log(f"  found: {rom}")
+        except Exception:
+            continue
+    if emu:
+        for path in iter_nand_ncas(emu):
+            try:
+                nca = switchfs.Nca(switchfs.MultiPartFile(str(path)), keys)
+            except Exception:
+                continue
+            before = (base, len(updates))
+            consider(nca)
+            if (base, len(updates)) != before:
+                log(f"  found in emulator NAND: {path.name}")
+    return base, updates
+
+
+def extract_v111(base, updates, manifest, workdir, log):
+    """Return a RomFS reader for the update that produces the Mario Party Superstars 1.1.1 archives."""
+    probe = next(e for e in manifest["archives"] if e["name"] == "font_holder.nx.bea")
+    probe_path = workdir / "probe.bea"
+    last_error = None
+    for upd in updates:
+        try:
+            romfs = switchfs.open_patched_romfs_ncas(base, upd)
+            if "Archive/font_holder.nx.bea" not in romfs.files:
+                continue
+            romfs.extract("Archive/font_holder.nx.bea", probe_path)
+            if sha256_file(probe_path) == probe["source_sha256"]:
+                log(f"  update {GAME_VERSION} found")
+                return romfs
+        except Exception as e:  # wrong update kind / unsupported layout: try the next one
+            last_error = e
+            continue
+    if last_error is not None:
+        log(f"  (could not read an update: {last_error})")
+    raise Fail(
+        f"the Mario Party Superstars {GAME_VERSION} update was not found.\n"
+        f"  Install the {GAME_VERSION} update in Eden, or put the update NSP next to this program.\n"
+        f"  If your copy is a RomFS dump instead, use: --romfs <RomFS folder>"
+    )
+
+
+# ------------------------------------------------------------------ build the mod
+def archive_dir_from_romfs(romfs_root: Path, manifest, log) -> Path:
+    root = romfs_root
+    if (root / "Archive").is_dir():
+        root = root / "Archive"
+    elif not any((root / e["name"]).exists() for e in manifest["archives"]):
+        raise Fail(f"{romfs_root} does not look like a RomFS dump (no Archive/ folder inside).")
+    log("Checking the game version ...")
+    for entry in manifest["archives"]:
+        path = root / entry["name"]
+        if not path.exists():
+            raise Fail(f"Archive/{entry['name']} is missing from {root}. Dump the full RomFS with update {GAME_VERSION} applied.")
+        if sha256_file(path) != entry["source_sha256"]:
+            raise Fail(
+                f"Archive/{entry['name']} is not from Mario Party Superstars {GAME_VERSION}.\n"
+                f"  Make sure you dumped RomFS with update {GAME_VERSION} applied."
+            )
+    return root
+
+
+def build_mod(archive_dir: Path, out: Path, manifest, log):
+    """Rebuild the mod archives from the user's originals and write them to out/romfs/Archive."""
+    out = out.resolve()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".iTzFaisal-", dir=str(out.parent)))
+    try:
+        dst_archive = staging / "mod" / "romfs" / "Archive"
+        dst_archive.mkdir(parents=True)
+        total_assets = 0
+        for entry in manifest["archives"]:
+            name = entry["name"]
+            source = archive_dir / name
+            log(f"  adding Arabic to {name} ...")
+            data = source.read_bytes()
+            if sha256_bytes(data) != entry["source_sha256"]:
+                raise Fail(f"Archive/{name} changed while installing - try again.")
+            arc = Archive(data)
+            replacements = {}
+            for asset in entry["assets"]:
+                old = arc.asset_data(asset["name"])
+                if sha256_bytes(old) != asset["source_sha256"]:
+                    raise Fail(f"Archive/{name}: unexpected content in {asset['name']} (wrong game version?).")
+                delta = resource("patches/" + asset["diff"]).read_bytes()
+                new = bsdiff4.patch(old, delta)
+                if sha256_bytes(new) != asset["result_sha256"]:
+                    raise Fail(f"Archive/{name}: patch for {asset['name']} failed verification.")
+                replacements[asset["name"]] = new
+            rebuilt = arc.rebuild(replacements, level=entry["zstd_level"])
+            if sha256_bytes(rebuilt) != entry["result_sha256"]:
+                raise Fail(f"Archive/{name}: rebuilt archive failed verification (zstd library mismatch?).")
+            (dst_archive / name).write_bytes(rebuilt)
+            total_assets += len(replacements)
+            del data, arc, replacements, rebuilt
+        if out.exists():
+            shutil.rmtree(out)
+        shutil.move(str(staging / "mod"), str(out))
+        return total_assets
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ main
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+    ap = argparse.ArgumentParser(description=f"Install {MOD_NAME} (Mario Party Superstars Arabic translation).")
+    ap.add_argument("paths", nargs="*", help="NSP/XCI files or folders to search")
+    ap.add_argument("--romfs", help="RomFS dump folder (contains Archive/), update 1.1.1 applied")
+    ap.add_argument("--emu-dir", help="emulator user folder")
+    ap.add_argument("--keys", help="prod.keys file (default: <emulator>/keys/prod.keys)")
+    ap.add_argument("--out", help="mod folder to write (default: <emulator>/load/<title id>/<mod name>)")
+    ap.add_argument("--no-pause", action="store_true")
+    args = ap.parse_args()
+    log = print
+
+    print(f"=== {MOD_NAME}: Mario Party Superstars Arabic translation ===")
+    print("=== تعريب ماريو بارتي سوبرستارز ===\n")
+    ok = False
+    try:
+        manifest = load_manifest()
+        if manifest.get("game_version") != GAME_VERSION:
+            raise Fail("installer data does not match this program - re-download it.")
+        emus = emulator_dirs(args.emu_dir)
+        emu = emus[0] if emus else None
+        if emu:
+            log(f"Emulator folder: {emu}")
+        elif not args.out:
+            raise Fail("Could not find Eden. Run Eden once with your keys installed, or use --emu-dir / --out.")
+        out = Path(args.out) if args.out else emu / "load" / TITLE_ID / MOD_NAME
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmpdir = Path(tmp)
+            if args.romfs:
+                source_dir = archive_dir_from_romfs(Path(args.romfs), manifest, log)
+            else:
+                keys = Path(args.keys) if args.keys else (emu / "keys" / "prod.keys" if emu else None)
+                if not keys or not keys.exists():
+                    raise Fail("prod.keys not found (use --keys).")
+                log("Looking for Mario Party Superstars ...")
+                extra = [(Path(p), True) for p in args.paths]
+                base, updates = find_game(emu, keys, extra, log)
+                if not base:
+                    raise Fail(
+                        "the Mario Party Superstars base game was not found.\n"
+                        "  Add the game to Eden, or put the NSP next to this program, or pass its folder as an argument."
+                    )
+                if not updates:
+                    raise Fail(
+                        f"the Mario Party Superstars {GAME_VERSION} update was not found.\n"
+                        "  Install the update in Eden, or put the update NSP next to this program."
+                    )
+                log("Reading the game files (applying the update) ...")
+                romfs = extract_v111(base, updates, manifest, tmpdir, log)
+                root = tmpdir / "rom"
+                archive_dir = root / "Archive"
+                archive_dir.mkdir(parents=True)
+                log("Extracting the files to patch ...")
+                for entry in manifest["archives"]:
+                    rom_name = "Archive/" + entry["name"]
+                    if rom_name not in romfs.files:
+                        raise Fail(f"Archive/{entry['name']} is missing from the game files.")
+                    target = archive_dir / entry["name"]
+                    romfs.extract(rom_name, target)
+                    if sha256_file(target) != entry["source_sha256"]:
+                        raise Fail(f"Archive/{entry['name']} is not from Mario Party Superstars {GAME_VERSION}.")
+                source_dir = archive_dir
+
+            log("Building the Arabic mod from your copy ...")
+            assets = build_mod(source_dir, out, manifest, log)
+
+        print(f"\nDone! Installed {len(manifest['archives'])} files ({assets} patched assets) to:\n  {out}\n")
+        print("تم التثبيت بنجاح! شغّل اللعبة ولغة النظام على الإنجليزية (الأمريكية أو البريطانية).\n")
+        print("1. Start Mario Party Superstars with the system language set to English (US or UK).")
+        print(f'   In Eden the mod "{MOD_NAME}" loads automatically (Properties > Add-Ons shows it).')
+        print("2. To uninstall, delete that folder (or untick the mod in Eden).")
+        ok = True
+    except Fail as e:
+        print(f"\nERROR: {e}")
+    except Exception as e:  # unexpected
+        print(f"\nUnexpected error: {e!r}")
+    if FROZEN and not args.no_pause:
+        try:
+            input("\nPress Enter to close... / اضغط Enter للإغلاق")
+        except EOFError:
+            pass
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

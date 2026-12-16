@@ -24,3 +24,8 @@ dependencies = [
 
 [tool.uv]
 package = false
+
+[dependency-groups]
+dev = [
+    "bsdiff4>=1.4.4",
+]

@@ -21,9 +21,11 @@ uv run tools/build_mario_font.py     # -> work/out_fonts/hsfont_mario(_out).bffn
 uv run tools/build_mod.py            # -> dist/iTzFaisal-Arabic   (default: fonts text ui)
 uv run tools/build_ui.py --preview work/board_art_preview
 uv run tools/preview.py work/preview.png middle "النص"
-uv run tools/build_mod.py release    # -> installer/source ZIP, no game archives
-uv run tools/install.py --romfs work/rom --output work/install-check/iTzFaisal-Arabic
 uv run tools/make_glossary.py        # names chunks (ar_00/01) -> text/glossary_names.json
+# release flow (see below):
+uv run tools/build_patches.py        # work/rom + dist/ -> patches/ (bsdiff of changed uncompressed assets)
+uv run tools/build_release.py        # PyInstaller one-file exe -> dist/Mario-Party-Superstars-Arabic.zip (+ .exe, .sha256)
+uv run installer/install.py --romfs work/rom --out work/install-test/iTzFaisal-Arabic --no-pause
 ```
 
 ## Data flow
@@ -31,8 +33,16 @@ uv run tools/make_glossary.py        # names chunks (ar_00/01) -> text/glossary_
   (+ `text/fixups.json`) -> `dist/iTzFaisal-Arabic/romfs/Archive/` (14 BEA replacements).
 - Edit `text/` or `tools/`, never `work/out_fonts` or `dist/`.
 - `work/`, `text/en.json`, `text/chunk_*.json` are game content: git-ignored, never committed or published.
-- `tools/install.py` rebuilds all 14 archives in a temporary workspace from the player's own RomFS, verified
-  against `tools/romfs-1.1.1.json`. Releases contain the builder, translation and OFL fonts and omit the built archives.
+- Release = one-click installer `Mario-Party-Superstars-Arabic.exe` (PyInstaller one-file, `installer/install.py`)
+  + `docs/INSTALL.md` + licences. It bundles `patches/` (4.3 MB): per changed asset a bsdiff4 delta of the
+  UNCOMPRESSED BEA asset (`patches/manifest.json` pins source/result SHA-256 of every archive and asset and the
+  zstd level: mess/font_holder 19, rest 10). `installer/bea.py` decompresses the user's asset (zstandard), applies
+  the delta and rewrites the archive exactly like `tools/bea.py` -> output is byte-identical to dist/ (verified).
+  No built archives are shipped or committed; patches are deltas of what the translation changed (like Well Dweller).
+- `installer/switchfs.py` is a copy of `tools/switchfs.py`; the installer reads NSPs/XCI/NAND with the emulator's
+  keys, picks the update whose patched RomFS `Archive/font_holder.nx.bea` matches the manifest (1.1.1), extracts the
+  14 archives, verifies hashes, rebuilds and writes `<emu>/load/01006FE013472000/iTzFaisal-Arabic/romfs/Archive/`.
+  `--romfs DIR` takes a dumped RomFS (with Archive/), `--out`, `--emu-dir`, `--keys`, `--no-pause` also exist.
 
 ## Engine facts
 - Text: `Archive/mess.nx.bea` holds every language (`mess/bin/<USen|EUen|...>/*.msbt`). USen and EUen differ in 24
@@ -79,3 +89,6 @@ uv run tools/make_glossary.py        # names chunks (ar_00/01) -> text/glossary_
 - Deploy: `uv run python work/deploy.py --title-id 01006FE013472000 --mod dist/iTzFaisal-Arabic --game "D:/Switch Games/Roms/Mario Party Superstars (NSP)(eShop)/Mario Party Superstars[01006FE013472000][US][v0].nsp" --wait 40`;
   drive with `work/ctl.py` (A=c B=x X=v Y=z + = m), screenshots in `work/shots/`.
 - `work/eden_test` holds copied keys: delete it when finished.
+- Installer smoke test (source or extracted exe): `--emu-dir work/eden_test/user --no-pause "D:/Switch Games/Roms/Mario Party Superstars (NSP)(eShop)"`
+  (default out goes into the test Eden's `load/`), then start the test Eden and screenshot. NEVER run the installer
+  without `--out`/`--emu-dir` pointing at the test Eden: it would write into the user's own Eden.
