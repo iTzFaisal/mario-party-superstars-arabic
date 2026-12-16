@@ -16,6 +16,7 @@ import sys
 import unicodedata
 
 import numpy as np
+from PIL import Image, ImageDraw
 from scipy import ndimage
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -85,7 +86,7 @@ def stylize(cov, ox, by, adv, form):
             left, base_row - r0)
 
 
-def render_set(font, wght, px, extra="!؟،"):
+def render_set(font, wght, px, extra="!؟،×؛٪"):
     r = Renderer(font, px, wght)
     out = {}
     gs = glyph_set(extra="")
@@ -95,4 +96,16 @@ def render_set(font, wght, px, extra="!؟،"):
         cov, ox, by, adv = r.render(text, idx)
         rgba, outer, left, base = stylize(cov, ox, by, adv, form_of(cp))
         out[cp] = (rgba, outer, left, adv, base)
+    # Lalezar has no black star. Draw the same five-point symbol used in
+    # minigame instructions rather than falling back to the missing glyph.
+    size = round(px * 0.55)
+    radius = size / 2
+    angles = np.arange(10) * np.pi / 5 - np.pi / 2
+    distances = np.where(np.arange(10) % 2 == 0, radius, radius * 0.44)
+    points = zip(radius + np.cos(angles) * distances, radius + np.sin(angles) * distances)
+    star = Image.new("L", (size + 1, size + 1))
+    ImageDraw.Draw(star).polygon(list(points), fill=255)
+    advance = size + 4
+    rgba, outer, left, base = stylize(np.asarray(star) / 255, 0, size + 1, advance, "isolated")
+    out[ord("★")] = (rgba, outer, left, advance, base)
     return out

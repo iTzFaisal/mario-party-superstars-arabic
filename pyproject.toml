@@ -1,7 +1,7 @@
 [project]
 name = "mario-party-superstars-arabic"
 version = "0.1.0"
-description = "Add your description here"
+description = "Arabic localization tools for Mario Party Superstars"
 authors = [
     { name = "Faisal Alkheraiji", email = "faisalalkheraiji@gmail.com" }
 ]
@@ -22,9 +22,5 @@ dependencies = [
     "zstandard>=0.26.0",
 ]
 
-[project.scripts]
-mario-party-superstars-arabic = "mario_party_superstars_arabic:main"
-
-[build-system]
-requires = ["uv_build>=0.13.15,<0.14.0"]
-build-backend = "uv_build"
+[tool.uv]
+package = false

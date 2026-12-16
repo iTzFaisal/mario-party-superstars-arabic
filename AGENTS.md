@@ -3,7 +3,7 @@
 <!-- Project memory for future sessions. Keep it current: commands, data flow, what breaks. -->
 
 Title `01006FE013472000`, game version **1.1.1** (update `v131072`, base US v0). Replaces **English (USen + EUen)**
-with Arabic: text, fonts (Noto Kufi Arabic 800 added to the Latin bitmap fonts), sprites (in progress).
+with Arabic: text, fonts (Noto Kufi Arabic 800 and Lalezar), and the five board logos and VS artwork.
 Mod name `iTzFaisal-Arabic`. Follow `text/GUIDE.md` for any text. Engine: NDcube Bezel Engine (same family as
 Super Mario Party Jamboree, `../smp-jamboree`), but an OLDER BEA version.
 
@@ -15,19 +15,24 @@ uv run tools/romfs_dump.py --title-id 01006FE013472000 --nsp "D:/Switch Games/Ro
 uv run tools/bea.py work/rom/Archive/mess.nx.bea work/x/mess        # list / extract a BEA
 uv run tools/extract_text.py         # -> text/en.json (3,136 unique strings)
 uv run tools/split_chunks.py         # -> text/chunk_00..14.json (00-01 = names)
-uv run tools/check_ar.py text/ar_*.json   # must show 0 errors
+uv run tools/check_ar.py text/ar_??.json  # must show 0 errors
 uv run tools/build_fonts.py          # -> work/out_fonts/*_newrodin.bffnt, hsfont_emote_01.bffnt (Noto Kufi 800)
 uv run tools/build_mario_font.py     # -> work/out_fonts/hsfont_mario(_out).bffnt (telop font, Lalezar)
-uv run tools/build_fcpx.py           # -> dist/.../font_holder.nx.bea (system-font name panes get Arabic)
-uv run tools/build_mod.py            # -> dist/iTzFaisal-Arabic   (steps: fonts text release)
+uv run tools/build_mod.py            # -> dist/iTzFaisal-Arabic   (default: fonts text ui)
+uv run tools/build_ui.py --preview work/board_art_preview
+uv run tools/preview.py work/preview.png middle "النص"
+uv run tools/build_mod.py release    # -> installer/source ZIP, no game archives
+uv run tools/install.py --romfs work/rom --output work/install-check/iTzFaisal-Arabic
 uv run tools/make_glossary.py        # names chunks (ar_00/01) -> text/glossary_names.json
 ```
 
 ## Data flow
 - `work/rom` (dump, 1.1.1) -> `work/x` (extracted) -> `text/en.json` -> `text/chunk_NN.json` -> `text/ar_NN.json`
-  (+ `text/fixups.json`) -> `dist/iTzFaisal-Arabic/romfs/Archive/{mess,Parts.lyt,Parts_jpuseu.lyt,font_holder}.nx.bea`.
+  (+ `text/fixups.json`) -> `dist/iTzFaisal-Arabic/romfs/Archive/` (14 BEA replacements).
 - Edit `text/` or `tools/`, never `work/out_fonts` or `dist/`.
 - `work/`, `text/en.json`, `text/chunk_*.json` are game content: git-ignored, never committed or published.
+- `tools/install.py` rebuilds all 14 archives in a temporary workspace from the player's own RomFS, verified
+  against `tools/romfs-1.1.1.json`. Releases contain the builder, translation and OFL fonts and omit the built archives.
 
 ## Engine facts
 - Text: `Archive/mess.nx.bea` holds every language (`mess/bin/<USen|EUen|...>/*.msbt`). USen and EUen differ in 24
@@ -40,7 +45,7 @@ uv run tools/make_glossary.py        # names chunks (ar_00/01) -> text/glossary_
   `hsfont_emote_00` = [emote_01 (Latin), emote_00 (JP)]. Arabic presentation forms are added to the newrodin fonts and
   emote_01 (BC4) in `Archive/Parts_jpuseu.lyt.nx.bea`. Alef = 1.05 x Latin cap height.
 - `hsfont_mario` (BC7 colour, gradient + purple outline) + `hsfont_mario_out` (BC4 black outer outline) in
-  `Archive/Parts.lyt.nx.bea` = big decorative title font: Latin + kana only (no Arabic yet).
+  `Archive/Parts.lyt.nx.bea` = decorative title font extended with shaped Arabic from Lalezar.
 - Icons (PUA): e000-e003 A/B/X/Y (position icons), e004-e00d lettered buttons, e00e/e00f +/-, e015 stick, e020 coin,
   e021 star, e023 heart.
 - The game cuts glyph pixels deeper below the baseline than the ORIGINAL font's FINF height - ascent (seen: dots of
@@ -56,6 +61,9 @@ uv run tools/make_glossary.py        # names chunks (ar_00/01) -> text/glossary_
   Pair(hsfont_small_newrodin.bffnt, original system fonts): Arabic/Latin from our font, everything else falls back.
 - Text reveal (typewriter) runs in string order, i.e. visual order: an Arabic line types in from its left end.
   Known limitation (same in Jamboree).
+- UI artwork: nested SARC/BNTX inside nine BEA archives. `tools/board_art.py` redraws the five board names and
+  VS; `tools/build_ui.py` replaces 64 images without changing dimensions or repacking layout data. It preserves
+  compressed blocks outside the edits. Official branding and historical screenshots are excluded from the redraw.
 
 ## Easy to break
 - Translations are keyed by `file/label` (+ `EU:` prefix). Changing extraction filtering re-keys nothing, but adding

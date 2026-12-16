@@ -1,6 +1,6 @@
 """Build the Arabic mod -> dist/iTzFaisal-Arabic/romfs/Archive/*.bea
 
-  uv run tools/build_mod.py [fonts] [text] [release]      (default: fonts text)
+  uv run tools/build_mod.py [fonts] [text] [ui] [release]  (default: fonts text ui)
 
 text : mess.nx.bea           USen + EUen msbt <- text/ar_*.json (+ text/fixups.json), shaped + visually reordered.
                              Every other language folder is kept byte-identical.
@@ -11,16 +11,19 @@ import glob
 import json
 import os
 import re
-import shutil
 import sys
+from pathlib import Path
+from zipfile import ZIP_DEFLATED, ZipFile
 
 sys.path.insert(0, os.path.dirname(__file__))
 from arabic_visual import convert  # noqa: E402
 from bea import Bea  # noqa: E402
+from build_fcpx import main as build_font_holder  # noqa: E402
 from ffnt import Ffnt  # noqa: E402
 from markup import PH_RE, TOKEN_RE, from_markup, to_markup  # noqa: E402
 from msbt import Msbt  # noqa: E402
-from build_mario_font import TELOP_IDS  # noqa: E402
+from build_mario_font import is_telop  # noqa: E402
+from build_ui import build_ui  # noqa: E402
 
 ROM = "work/rom/Archive/"
 MOD = "dist/iTzFaisal-Arabic"
@@ -61,10 +64,6 @@ def to_visual(ar, en):
     s = PH_RE.sub(lambda m: "{%s:%s}" % (kinds.get(m.group(), "n"), m.group()[1]), ar)
     v = convert(s, number_keys=("n",), word_keys=("v1", "p"))
     return re.sub(r"\{(?:n|v1):(\d)\}", r"[\1]", v)
-
-
-def is_telop(ref):
-    return "_tlp" in ref or ref.split(":")[-1] in TELOP_IDS
 
 
 def load_translations():
@@ -159,19 +158,42 @@ def build_fonts():
     os.makedirs(OUT, exist_ok=True)
     b.save(f"{OUT}Parts_jpuseu.lyt.nx.bea", reps, level=10)
     print("fonts: Parts_jpuseu.lyt.nx.bea written")
+    build_font_holder()
 
 
 def release():
-    zp = shutil.make_archive("dist/iTzFaisal-Arabic", "zip", "dist", "iTzFaisal-Arabic")
+    # The rebuilt archives contain other languages and original art. Ship the
+    # installer and translation sources; build those archives on the player's PC.
+    root = Path(__file__).resolve().parents[1]
+    name = "iTzFaisal-Arabic-Superstars-1.1.1"
+    zp = root / "dist" / f"{name}.zip"
+    zp.parent.mkdir(exist_ok=True)
+    sources = (
+        "README.md", "LICENSE", ".python-version", "pyproject.toml", "uv.lock",
+        "fonts/*.ttf", "fonts/*-OFL.txt", "text/ar_[0-9][0-9].json",
+        "text/fixups.json", "text/GUIDE.md", "text/glossary_names.json",
+        "tools/*.py", "tools/romfs-1.1.1.json",
+    )
+    paths = []
+    for pattern in sources:
+        matches = sorted(root.glob(pattern))
+        if not matches:
+            raise FileNotFoundError(pattern)
+        paths.extend(matches)
+    with ZipFile(zp, "w", compression=ZIP_DEFLATED) as archive:
+        for path in paths:
+            archive.write(path, f"{name}/{path.relative_to(root).as_posix()}")
     print("release:", zp)
 
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
-    steps = sys.argv[1:] or ["fonts", "text"]
+    steps = sys.argv[1:] or ["fonts", "text", "ui"]
     if "fonts" in steps:
         build_fonts()
     if "text" in steps:
         build_text()
+    if "ui" in steps:
+        build_ui()
     if "release" in steps:
         release()

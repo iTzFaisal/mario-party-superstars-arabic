@@ -35,12 +35,22 @@ def telop_chars():
     ar = {}
     for p in sorted(glob.glob("text/ar_*.json")):
         ar.update(json.load(open(p, encoding="utf-8")))
+    en = json.load(open("text/en.json", encoding="utf-8"))
+    fix = json.load(open("text/fixups.json", encoding="utf-8"))
     chars = set()
-    for k, v in ar.items():
-        if "_tlp" in k or k in TELOP_IDS or k.startswith(TELOP_IDS):
-            vis = convert(PH_RE.sub("", v))
-            chars |= set(TOKEN_RE.sub("", vis))
+    for key, entry in en.items():
+        if not any(is_telop(ref) for ref in entry["refs"]):
+            continue
+        text = fix.get(key, ar.get(key, ""))
+        for old, new in fix.get("_replace", []):
+            text = text.replace(old, new)
+        vis = convert(PH_RE.sub("{n:0}", text))
+        chars |= set(TOKEN_RE.sub("", vis).replace("{n:0}", ""))
     return {ord(c) for c in chars if ord(c) > 0x7F}
+
+
+def is_telop(ref):
+    return "_tlp" in ref or ref.removeprefix("EU:").startswith(TELOP_IDS)
 
 
 def rgba_cells(f):
