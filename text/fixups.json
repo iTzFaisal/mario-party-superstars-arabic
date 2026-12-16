@@ -1,0 +1,4 @@
+{
+ "_comment": "Late overrides applied by tools/build_mod.py over text/ar_*.json. {id: full markup}; _replace = [[old, new], ...] applied to every string.",
+ "_replace": []
+}
